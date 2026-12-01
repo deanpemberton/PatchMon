@@ -156,7 +156,7 @@ func ReadAdvisories(now time.Time) (Evidence, error) {
 		return Evidence{}, err
 	}
 	for _, h := range e.Hosts {
-		if h.BackupComplete || h.RecoveryVerified || h.ApplicationHealthy || !h.BackupAt.IsZero() {
+		if h.BackupComplete || h.RecoveryVerified || h.ApplicationHealthy || !h.BackupAt.IsZero() || len(h.ResolvedFindings) != 0 {
 			return Evidence{}, errors.New("observer must not attest execution gates")
 		}
 		for _, target := range h.Targets {
