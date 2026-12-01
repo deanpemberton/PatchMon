@@ -21,14 +21,14 @@ jobs:
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      SOURCE_SHA: 2993dae05173fd9cc3f8ca0b7c5d8d4ac36b95a7
-      BUILD_VERSION: 2.1.9-rc.remediation.10
-      RELEASE_TAG: remediation-shadow-2993dae05173
-      CHECK_RUNS: "45903634609 45903634722 45903634624 45903634638"
+      SOURCE_SHA: 7437965347c160ef2ac6653b86cc7182db1834c7
+      BUILD_VERSION: 2.1.9-rc.remediation.11
+      RELEASE_TAG: remediation-shadow-7437965347c1
+      CHECK_RUNS: "46727817803 46727817849 46727817830 46727818171"
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
-          ref: 2993dae05173fd9cc3f8ca0b7c5d8d4ac36b95a7
+          ref: 7437965347c160ef2ac6653b86cc7182db1834c7
           persist-credentials: false
       - name: Verify exact source and CI gates
         run: |
