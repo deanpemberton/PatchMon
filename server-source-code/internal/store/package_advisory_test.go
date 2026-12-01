@@ -58,7 +58,7 @@ func TestPackageAdvisorySQLScopeAndSort(t *testing.T) {
 		t.Fatalf("wrong severity sort: %s", sort)
 	}
 	query, args = listPackagesSQL(packagesListFilters{}, "cvssScore", "desc", 25, 0)
-	if !strings.Contains(query, "WITH pending_scope AS") || len(args) != 4 {
+	if !strings.Contains(query, "pending_scope AS") || len(args) != 4 {
 		t.Fatal("missing evidence did not retain live pending inventory")
 	}
 }
@@ -92,9 +92,37 @@ func TestPendingPriorityMatchesScheduler(t *testing.T) {
 		}
 	}
 	query, _ := listPackagesSQL(packagesListFilters{AdvisoryJSON: "[]"}, "severity", "desc", 25, 0)
-	for _, required := range []string{"v.candidate=hp.available_version", "NOT hp.needs_update AND v.candidate='' AND ps.package_id IS NULL", "ld.severity=CASE v.rank", "a.host_count,0)<ps.pending_count"} {
+	for _, required := range []string{"v.candidate=hp.available_version", "NOT hp.needs_update AND v.candidate='' AND ps.package_id IS NULL", "ld.severity=CASE v.rank", "a.host_count,0)<ps.pending_count", "'awaiting_evidence'", "'outside_policy'", "'mixed_policy_scope'", "'policy_unavailable'", "patch_policy_exclusions", "in_policy AND state IS NULL"} {
 		if !strings.Contains(query, required) {
 			t.Fatalf("missing candidate-specific guard %q", required)
 		}
+	}
+}
+
+func TestCombinedAdvisoryRowsPreserveExecutionPriority(t *testing.T) {
+	now := time.Now().UTC()
+	score := 9.8
+	target := remediation.Target{Package: "fixture", Installed: "1", Candidate: "2", FirstSeen: now}
+	critical := target
+	critical.Security = true
+	critical.VendorApplicable = true
+	critical.CVE = "CVE-2099-12345"
+	critical.Score = &score
+	critical.ScoreVersion = "3.1"
+	critical.ScoreSource = "fixture"
+	host := remediation.HostEvidence{HostID: "approved", IdentityFingerprint: "identity", PackagesHash: "hash", ObservedAt: now, Targets: []remediation.Target{critical}}
+	other := host
+	other.HostID = "outside"
+	conflicting := host
+	conflicting.Targets = []remediation.Target{target}
+	execution := remediation.Evidence{GeneratedAt: now, Hosts: []remediation.HostEvidence{host}}
+	observation := remediation.Evidence{GeneratedAt: now, Hosts: []remediation.HostEvidence{conflicting, other}}
+	rows := combinedPackageAdvisoryRows(execution, observation, now)
+	if len(rows) != 2 || rows[0].HostID != "approved" || advisorySeverity(rows[0].Rank) != remediation.SeverityCritical || rows[1].HostID != "outside" {
+		t.Fatalf("observer changed execution priority or omitted outside host: %+v", rows)
+	}
+	observation.GeneratedAt = now.Add(-time.Hour)
+	if rows = combinedPackageAdvisoryRows(execution, observation, now); len(rows) != 1 {
+		t.Fatalf("stale observer evidence accepted: %+v", rows)
 	}
 }

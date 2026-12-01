@@ -104,6 +104,10 @@ function priorityStatus(pkg) {
 	const labels = {
 		no_update_available: "No update available",
 		awaiting_evidence_or_outside_scope: "Awaiting evidence / outside policy",
+		awaiting_evidence: "Awaiting current evidence",
+		outside_policy: "Outside automatic policy",
+		mixed_policy_scope: "Some hosts outside automatic policy",
+		policy_unavailable: "Policy status unavailable",
 		awaiting_evaluation: "Awaiting scheduler evaluation",
 		dispatched: "Dispatched",
 		eligible: "Eligible — awaiting dispatch",
@@ -127,7 +131,7 @@ function packageAdvisoryTitle(pkg) {
 		: "No numeric CVSS verified.";
 	const priority =
 		pkg.severity === "unclassified_security"
-			? "Security update without a verified applicable score; urgent four-hour policy."
+			? "Security update without a verified applicable score; urgent four-hour policy where authorised."
 			: "";
 	return [
 		scope,
@@ -764,7 +768,11 @@ const Packages = () => {
 					>
 						{Number.isFinite(pkg.cvssScore)
 							? pkg.cvssScore.toFixed(1)
-							: "Unknown"}
+							: pkg.priorityStatus?.includes("awaiting_evidence")
+								? "No evidence"
+								: pkg.severity === "routine"
+									? "—"
+									: "Unscored"}
 					</span>
 				);
 			case "severity": {

@@ -108,12 +108,30 @@ func packageAdvisoryRows(e remediation.Evidence, now time.Time) []packageAdvisor
 	return rows
 }
 
-func currentPackageAdvisories(now time.Time) string {
-	e, err := remediation.Read(now)
-	if err != nil {
-		return ""
+// Execution evidence takes precedence for every host with a current execution
+// observation. Observation evidence cannot modify its priority or SLA.
+func combinedPackageAdvisoryRows(execution, observation remediation.Evidence, now time.Time) []packageAdvisoryRow {
+	rows := packageAdvisoryRows(execution, now)
+	covered := make(map[string]bool)
+	if remediation.Fresh(execution.GeneratedAt, now, remediation.MaxEvidenceAge) {
+		for _, h := range execution.Hosts {
+			if h.IdentityFingerprint != "" && h.PackagesHash != "" && remediation.Fresh(h.ObservedAt, now, remediation.MaxEvidenceAge) {
+				covered[h.HostID] = true
+			}
+		}
 	}
-	rows := packageAdvisoryRows(e, now)
+	for _, row := range packageAdvisoryRows(observation, now) {
+		if !covered[row.HostID] {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+func currentPackageAdvisories(now time.Time) string {
+	execution, _ := remediation.Read(now)
+	observation, _ := remediation.ReadAdvisories(now)
+	rows := combinedPackageAdvisoryRows(execution, observation, now)
 	if len(rows) == 0 {
 		return ""
 	}
@@ -147,12 +165,28 @@ func packageAdvisorySQL(filters packagesListFilters, args []any) (cte, columns, 
 	policy := os.Getenv("PATCHMON_PRIORITY_ONLY_POLICY_ID")
 	args = append(args, policy)
 	policyParam := "$" + strconv.Itoa(len(args))
-	cte = `WITH pending_scope AS (
- SELECT hp.package_id,count(*)::int AS pending_count,
-        count(*) FILTER (WHERE hp.is_security_update)::int AS security_count
- FROM host_packages hp
+	cte = `WITH policy_scope AS (
+ SELECT rp.policy_id, rp.settings
+ FROM patch_remediation_policies rp
+ WHERE rp.policy_id=` + policyParam + ` AND rp.settings->>'mode'='automatic'
+ AND jsonb_typeof(rp.settings->'backup_only_host_ids')='array'
+), pending_installations AS (
+ SELECT hp.package_id,hp.host_id,hp.is_security_update,
+   COALESCE((ps.settings->'backup_only_host_ids') ? hp.host_id::text
+     AND ps.policy_id=(SELECT a.patch_policy_id FROM patch_policy_assignments a
+       WHERE (a.target_type='host' AND a.target_id=hp.host_id)
+         OR (a.target_type='host_group' AND EXISTS(SELECT 1 FROM host_group_memberships m
+              WHERE m.host_id=hp.host_id AND m.host_group_id=a.target_id))
+       ORDER BY CASE WHEN a.target_type='host' THEN 0 ELSE 1 END,a.created_at,a.id LIMIT 1)
+     AND NOT EXISTS(SELECT 1 FROM patch_policy_exclusions e
+       WHERE e.host_id=hp.host_id AND e.patch_policy_id=ps.policy_id),false) AS in_policy
+ FROM host_packages hp LEFT JOIN policy_scope ps ON true
  WHERE hp.needs_update AND hp.available_version IS DISTINCT FROM hp.current_version` + where + `
- GROUP BY hp.package_id
+), pending_scope AS (
+ SELECT package_id,count(*)::int AS pending_count,
+        count(*) FILTER (WHERE is_security_update)::int AS security_count,
+        count(*) FILTER (WHERE in_policy)::int AS in_policy_count
+ FROM pending_installations GROUP BY package_id
 ), live_decisions AS (
  SELECT x->>'host_id' AS host_id, d->'target'->>'package' AS package,
         d->'target'->>'installed' AS installed,d->'target'->>'candidate' AS candidate,
@@ -173,7 +207,7 @@ func packageAdvisorySQL(filters packagesListFilters, args []any) (cte, columns, 
  AND coalesce(d->'target'->>'candidate','')<>''
 ), matched AS (
  SELECT p.id AS package_id,v.*,hp.needs_update AS pending,
-        ld.deadline,ld.first_seen,ld.state
+        ld.deadline,ld.first_seen,ld.state,COALESCE(pi.in_policy,false) AS in_policy
  FROM jsonb_to_recordset(` + param + `::jsonb) AS v(
       host_id text, fingerprint text, package_hash text, os text, os_version text,
       package text, installed text, candidate text,cve text, cvss double precision,
@@ -186,6 +220,7 @@ func packageAdvisorySQL(filters packagesListFilters, args []any) (cte, columns, 
  JOIN packages p ON p.name=v.package
  JOIN host_packages hp ON hp.host_id=h.id AND hp.package_id=p.id AND hp.current_version=v.installed
  LEFT JOIN pending_scope ps ON ps.package_id=p.id
+ LEFT JOIN pending_installations pi ON pi.package_id=p.id AND pi.host_id=h.id
  LEFT JOIN live_decisions ld ON ld.host_id=v.host_id AND ld.package=v.package AND ld.installed=v.installed AND ld.candidate=v.candidate
  AND ld.severity=CASE v.rank WHEN 7 THEN 'exploited' WHEN 6 THEN 'critical' WHEN 5 THEN 'unclassified_security' WHEN 4 THEN 'high' WHEN 3 THEN 'medium' WHEN 2 THEN 'low' WHEN 1 THEN 'none' WHEN 0 THEN 'routine' ELSE 'unknown' END
  WHERE hp.last_checked >= (now() AT TIME ZONE 'UTC') - interval '24 hours'
@@ -200,14 +235,14 @@ func packageAdvisorySQL(filters packagesListFilters, args []any) (cte, columns, 
         (array_agg(NULLIF(score_version,'') ORDER BY rank DESC NULLS LAST,cvss DESC NULLS LAST,cve))[1] AS cvss_version,
         (array_agg(NULLIF(score_source,'') ORDER BY rank DESC NULLS LAST,cvss DESC NULLS LAST,cve))[1] AS cvss_source,
         min(deadline) AS deadline,min(first_seen) AS first_seen,
-        bool_or(pending AND state IS NULL) AS awaiting_evaluation,
-        string_agg(DISTINCT state,', ' ORDER BY state) FILTER(WHERE pending) AS state
+        bool_or(pending AND in_policy AND state IS NULL) AS awaiting_evaluation,
+        string_agg(DISTINCT state,', ' ORDER BY state) FILTER(WHERE pending AND in_policy) AS state
  FROM matched GROUP BY package_id
 )
 `
 	// If only some pending installations have evidence, say so; never
 	// present a non-pending advisory as the pending update's priority.
-	columns = "a.cvss_score, a.severity_rank, COALESCE(a.host_count,0), COALESCE(a.cve_count,0), a.cvss_version, a.cvss_source, COALESCE(ps.pending_count,0)>0, a.deadline, a.first_seen, CASE WHEN ps.pending_count IS NULL THEN 'no_update_available' WHEN COALESCE(a.host_count,0)<ps.pending_count THEN 'awaiting_evidence_or_outside_scope' WHEN a.awaiting_evaluation THEN 'awaiting_evaluation' ELSE COALESCE(a.state,'awaiting_evaluation') END"
+	columns = "a.cvss_score, a.severity_rank, COALESCE(a.host_count,0), COALESCE(a.cve_count,0), a.cvss_version, a.cvss_source, COALESCE(ps.pending_count,0)>0, a.deadline, a.first_seen, CASE WHEN ps.pending_count IS NULL THEN 'no_update_available' ELSE concat_ws(', ', CASE WHEN COALESCE(a.host_count,0)<ps.pending_count THEN 'awaiting_evidence' END, CASE WHEN NOT EXISTS(SELECT 1 FROM policy_scope) THEN 'policy_unavailable' WHEN ps.in_policy_count=0 THEN 'outside_policy' WHEN ps.in_policy_count<ps.pending_count THEN 'mixed_policy_scope' END, CASE WHEN ps.in_policy_count>0 AND COALESCE(a.awaiting_evaluation,false) THEN 'awaiting_evaluation' END, NULLIF(a.state,'')) END"
 	join = "\nLEFT JOIN matched_advisories a ON a.package_id = p.id\nLEFT JOIN pending_scope ps ON ps.package_id=p.id\n"
 	return cte, columns, join, args
 }

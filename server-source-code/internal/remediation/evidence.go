@@ -21,6 +21,8 @@ const (
 	EvidencePathEnv  = "PATCHMON_REMEDIATION_EVIDENCE_FILE"
 	PublicKeyEnv     = "PATCHMON_REMEDIATION_PUBLIC_KEY"
 	ExecutionEnv     = "PATCHMON_REMEDIATION_EXECUTION"
+	AdvisoryPathEnv  = "PATCHMON_ADVISORY_EVIDENCE_FILE"
+	AdvisoryKeyEnv   = "PATCHMON_ADVISORY_PUBLIC_KEY"
 )
 
 type HostEvidence struct {
@@ -137,8 +139,37 @@ func Verify(raw []byte, key ed25519.PublicKey, now time.Time) (Evidence, error) 
 }
 
 func Read(now time.Time) (Evidence, error) {
-	path := os.Getenv(EvidencePathEnv)
-	key, err := base64.StdEncoding.Strict().DecodeString(os.Getenv(PublicKeyEnv))
+	return readSignedEvidence(now, os.Getenv(EvidencePathEnv), os.Getenv(PublicKeyEnv))
+}
+
+// ReadAdvisories is deliberately separate from Read, which is the only
+// execution evidence reader. Never trust a fleet observer as a patch signer.
+func ReadAdvisories(now time.Time) (Evidence, error) {
+	path, encodedKey := os.Getenv(AdvisoryPathEnv), os.Getenv(AdvisoryKeyEnv)
+	key, err := base64.StdEncoding.Strict().DecodeString(encodedKey)
+	executionKey, executionErr := base64.StdEncoding.Strict().DecodeString(os.Getenv(PublicKeyEnv))
+	if path == os.Getenv(EvidencePathEnv) || err != nil || (executionErr == nil && bytes.Equal(key, executionKey)) {
+		return Evidence{}, errors.New("observation and execution trust must be separate")
+	}
+	e, err := readSignedEvidence(now, path, encodedKey)
+	if err != nil {
+		return Evidence{}, err
+	}
+	for _, h := range e.Hosts {
+		if h.BackupComplete || h.RecoveryVerified || h.ApplicationHealthy || !h.BackupAt.IsZero() {
+			return Evidence{}, errors.New("observer must not attest execution gates")
+		}
+		for _, target := range h.Targets {
+			if target.FixedCandidateVerified {
+				return Evidence{}, errors.New("observer must not attest verified fixes")
+			}
+		}
+	}
+	return e, nil
+}
+
+func readSignedEvidence(now time.Time, path, encodedKey string) (Evidence, error) {
+	key, err := base64.StdEncoding.Strict().DecodeString(encodedKey)
 	if path == "" || err != nil || len(key) != ed25519.PublicKeySize {
 		return Evidence{}, errors.New("signed evidence is not configured")
 	}
