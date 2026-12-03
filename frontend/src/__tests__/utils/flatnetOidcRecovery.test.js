@@ -18,7 +18,9 @@ describe("Flatnet automatic OIDC recovery", () => {
 		expect(shouldStartFlatnetOidc(base)).toBe(true);
 	});
 	it("recovers via top-level navigation when proxy auth blocks config XHR", () => {
-		expect(shouldStartFlatnetOidc({ ...base, config: null, configFailed: true })).toBe(true);
+		expect(
+			shouldStartFlatnetOidc({ ...base, config: null, configFailed: true }),
+		).toBe(true);
 	});
 	it.each([
 		{ search: "?error=Authentication+failed" },
@@ -31,7 +33,9 @@ describe("Flatnet automatic OIDC recovery", () => {
 		{ origin: "https://patchmon.app.flatnet.nz.evil.example" },
 		{ config: { enabled: false, disableLocalAuth: false } },
 		{ config: { enabled: true, disableLocalAuth: false } },
-		{ config: { enabled: true, disableLocalAuth: true, passwordFallback: true } },
+		{
+			config: { enabled: true, disableLocalAuth: true, passwordFallback: true },
+		},
 	])("does not automatically navigate for %j", (overrides) => {
 		expect(shouldStartFlatnetOidc({ ...base, ...overrides })).toBe(false);
 	});
