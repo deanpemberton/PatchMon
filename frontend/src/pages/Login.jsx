@@ -179,7 +179,8 @@ const Login = () => {
 					config: oidcConfig,
 					configFailed: oidcConfigFailed,
 				})
-			) return;
+			)
+				return;
 			sessionStorage.setItem(AUTO_OIDC_ATTEMPT, "true");
 			window.location.replace(OIDC_LOGIN_PATH);
 		} catch {
@@ -925,7 +926,9 @@ const Login = () => {
 										className={`${hideLocalAuth ? "" : "mt-4"} w-full flex justify-center py-2 px-4 border border-secondary-300 dark:border-secondary-600 rounded-md shadow-sm text-sm font-medium text-secondary-700 dark:text-secondary-200 bg-white dark:bg-secondary-800 hover:bg-secondary-50 dark:hover:bg-secondary-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary-500`}
 										type="button"
 									>
-										{flatnetConfigFallback ? "Login with Authelia" : oidcConfig.buttonText || "Login with SSO"}
+										{flatnetConfigFallback
+											? "Login with Authelia"
+											: oidcConfig.buttonText || "Login with SSO"}
 									</button>
 								</div>
 							)}
