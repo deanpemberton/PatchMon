@@ -164,16 +164,20 @@ func TestMigrationAndRemediationRepository(t *testing.T) {
 			dry                    bool
 			age                    time.Duration
 			completed              bool
+			approved, linked       bool
 			expire                 bool
 		}{
-			{"old manual dry run", "validated", "{}", true, time.Hour, true, true},
-			{"fresh manual dry run", "validated", "{}", true, time.Minute, true, false},
-			{"managed priority validation", "validated", `{"severity_remediation":true,"priority_only":true}`, true, time.Hour, true, false},
-			{"unconfirmed completion", "validated", "{}", true, time.Hour, false, false},
-			{"running install", "running", "{}", false, time.Hour, false, false},
-			{"disconnected install", "agent_disconnected", "{}", false, time.Hour, false, false},
-			{"pending approval", "pending_approval", "{}", false, time.Hour, false, false},
-			{"approved validation", "approved", "{}", true, time.Hour, true, false},
+			{"old manual dry run", "validated", "{}", true, time.Hour, true, false, false, true},
+			{"expiry boundary", "validated", "{}", true, 30 * time.Minute, true, false, false, true},
+			{"fresh manual dry run", "validated", "{}", true, time.Minute, true, false, false, false},
+			{"managed priority validation", "validated", `{"severity_remediation":true,"priority_only":true}`, true, time.Hour, true, false, false, false},
+			{"unconfirmed completion", "validated", "{}", true, time.Hour, false, false, false, false},
+			{"running install", "running", "{}", false, time.Hour, false, false, false, false},
+			{"disconnected install", "agent_disconnected", "{}", false, time.Hour, false, false, false, false},
+			{"pending approval", "pending_approval", "{}", false, time.Hour, false, false, false, false},
+			{"approved validation", "approved", "{}", true, time.Hour, true, true, false, false},
+			{"approval already recorded", "validated", "{}", true, time.Hour, true, true, false, false},
+			{"linked execution exists", "validated", "{}", true, time.Hour, true, false, true, false},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -182,8 +186,21 @@ func TestMigrationAndRemediationRepository(t *testing.T) {
 					ts := now.Add(-tc.age)
 					completed = &ts
 				}
-				exec("INSERT INTO patch_runs(id,host_id,job_id,patch_type,status,dry_run,updated_at,completed_at,policy_snapshot) VALUES('fixture-validation','fixture-host','fixture-validation-job','patch_package',$1,$2,$3,$4,$5::jsonb)", tc.status, tc.dry, now.Add(-tc.age), completed, tc.snapshot)
+				var approvedBy *string
+				if tc.approved {
+					user := "fixture-owner"
+					approvedBy = &user
+				}
+				exec("INSERT INTO patch_runs(id,host_id,job_id,patch_type,status,dry_run,updated_at,completed_at,policy_snapshot,approved_by_user_id) VALUES('fixture-validation','fixture-host','fixture-validation-job','patch_package',$1,$2,$3,$4,$5::jsonb,$6)", tc.status, tc.dry, now.Add(-tc.age), completed, tc.snapshot, approvedBy)
 				defer exec("DELETE FROM patch_runs WHERE id='fixture-validation'")
+				if tc.linked {
+					exec("INSERT INTO patch_runs(id,host_id,job_id,patch_type,status,dry_run,updated_at,completed_at,validation_run_id) VALUES('fixture-linked','fixture-host','fixture-linked-job','patch_package','completed',false,NOW(),NOW(),'fixture-validation')")
+					defer exec("DELETE FROM patch_runs WHERE id='fixture-linked'")
+				}
+				before, e := ActiveCount(ctx, d, "")
+				if e != nil {
+					t.Fatal(e)
+				}
 				n, e := ExpireAbandonedManualValidations(ctx, d, now)
 				want, count := tc.status, int64(0)
 				if tc.expire {
@@ -195,6 +212,10 @@ func TestMigrationAndRemediationRepository(t *testing.T) {
 				}
 				if e = d.RawQueryRow(ctx, "SELECT status FROM patch_runs WHERE id='fixture-validation'").Scan(&status); e != nil || status != want {
 					t.Fatalf("status=%s want=%s err=%v", status, want, e)
+				}
+				after, e := ActiveCount(ctx, d, "")
+				if e != nil || int64(before-after) != count {
+					t.Fatalf("global slots before=%d after=%d want release=%d err=%v", before, after, count, e)
 				}
 				if n, e = ExpireAbandonedManualValidations(ctx, d, now); e != nil || n != 0 {
 					t.Fatalf("non-idempotent expiry count=%d err=%v", n, e)
