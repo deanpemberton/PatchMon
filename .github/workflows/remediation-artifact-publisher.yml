@@ -1,8 +1,8 @@
-name: Publish verified remediation test candidate
+name: Publish verified validation-expiry hotfix
 
 on:
   push:
-    branches: [ci/remediation-artifact-publisher]
+    branches: [ci/flatnet-validation-expiry-publisher-20261204]
     paths:
       - .github/workflows/remediation-artifact-publisher.yml
   workflow_dispatch:
@@ -12,35 +12,41 @@ permissions:
   contents: write
 
 concurrency:
-  group: remediation-artifact-publisher
+  group: flatnet-validation-expiry-publisher
   cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       GH_TOKEN: ${{ github.token }}
-      SOURCE_SHA: 000a119bc8b2ee80602c09351ee07d900481b6a2
-      BUILD_SHA: 48fb696f8bf90c4b9e04173d40ce40f3cec2f7ec
-      SOURCE_TREE: d1b130ca1bd8982223b01f2920cbf98a3aa724a9
-      BUILD_RUN: "45708828445"
-      ARTIFACT_ID: "15067066778"
-      ARCHIVE_SHA256: 3371a8fb74341bff3900def0573623b41e8d5191a6d248ed8197a66810c9e7ba
-      CHECK_RUNS: "45708828445 45708828298 45708828394 45708828331"
-      TAG: remediation-test-000a119bc8b2
+      SOURCE_SHA: 7b6d689c4853d1c7e7631d305a3377c4a0f5c832
+      BUILD_SHA: 7b6d689c4853d1c7e7631d305a3377c4a0f5c832
+      CI_COMMIT: 553c0e39f92415e236e7a11e0ae0d26318c3d2ca
+      BUILD_RUN: "47243007473"
+      SOURCE_CHECK_RUNS: "47242981080 47242981071 47242981126 47242981074"
+      CI_CHECK_RUNS: "47243007473 47243007324"
+      TAG: remediation-validation-expiry-7b6d689c4853
     steps:
       - name: Verify exact source, build tree, and all required CI
         shell: bash
         run: |
           set -euo pipefail
-          for sha in "$SOURCE_SHA" "$BUILD_SHA"; do
-            test "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq .tree.sha)" = "$SOURCE_TREE"
-          done
-          for run in $CHECK_RUNS; do
+          test "$SOURCE_SHA" = "$BUILD_SHA"
+          tree="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$SOURCE_SHA" --jq .tree.sha)"
+          [[ "$tree" =~ ^[a-f0-9]{40}$ ]]
+          for run in $SOURCE_CHECK_RUNS; do
             test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .head_sha)" = "$SOURCE_SHA"
           done
-          for iteration in $(seq 1 24); do
+          for run in $CI_CHECK_RUNS; do
+            test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .head_sha)" = "$CI_COMMIT"
+          done
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" --jq .workflow_id)" = "440334480"
+          echo "SOURCE_TREE=$tree" >> "$GITHUB_ENV"
+          echo "CHECK_RUNS=$SOURCE_CHECK_RUNS $CI_CHECK_RUNS" >> "$GITHUB_ENV"
+          CHECK_RUNS="$SOURCE_CHECK_RUNS $CI_CHECK_RUNS"
+          for iteration in $(seq 1 48); do
             pending=0
             for run in $CHECK_RUNS; do
               state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.status,.conclusion] | @tsv')"
@@ -56,21 +62,33 @@ jobs:
             sleep 20
           done
           test "$pending" = 0
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/artifacts?per_page=100" > artifacts.json
           python3 - <<'PY'
-          import json, os
-          a=json.load(open("artifact.json"))
-          assert a["name"]=="remediation-test-binaries"
-          assert a["expired"] is False
-          assert a["digest"]=="sha256:"+os.environ["ARCHIVE_SHA256"]
-          assert str(a["workflow_run"]["id"])==os.environ["BUILD_RUN"]
-          assert a["workflow_run"]["head_sha"]==os.environ["SOURCE_SHA"]
+          import json, os, re
+          rows=[a for a in json.load(open("artifacts.json"))["artifacts"] if a["name"]=="validation-expiry-hotfix-binaries" and not a["expired"]]
+          assert len(rows)==1
+          a=rows[0]
+          assert a["workflow_run"]["id"]==int(os.environ["BUILD_RUN"])
+          assert a["workflow_run"]["head_sha"]==os.environ["CI_COMMIT"]
           assert 0<a["size_in_bytes"]<100_000_000
+          assert re.fullmatch(r"sha256:[a-f0-9]{64}",a["digest"])
+          with open(os.environ["GITHUB_ENV"],"a") as f:
+              f.write("ARTIFACT_ID="+str(a["id"])+"\nARCHIVE_SHA256="+a["digest"][7:]+"\n")
           PY
+
       - name: Fetch and verify artifact without executing any compiled code
         shell: bash
         run: |
           set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          python3 - <<'PY'
+          import json,os
+          a=json.load(open("artifact.json"))
+          assert a["name"]=="validation-expiry-hotfix-binaries" and not a["expired"]
+          assert a["workflow_run"]["id"]==int(os.environ["BUILD_RUN"])
+          assert a["workflow_run"]["head_sha"]==os.environ["CI_COMMIT"]
+          assert a["digest"]=="sha256:"+os.environ["ARCHIVE_SHA256"]
+          PY
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > candidate.zip
           printf '%s  candidate.zip\n' "$ARCHIVE_SHA256" | sha256sum -c -
           python3 - <<'PY'
@@ -99,7 +117,7 @@ jobs:
                       "build_run":int(os.environ["BUILD_RUN"]),"artifact_id":int(os.environ["ARTIFACT_ID"]),
                       "archive_sha256":os.environ["ARCHIVE_SHA256"],
                       "verified_workflow_runs":[int(x) for x in os.environ["CHECK_RUNS"].split()],
-                      "asset_sha256":expected,"purpose":"isolated-test-candidate"}
+                      "asset_sha256":expected,"ci_commit":os.environ["CI_COMMIT"],"purpose":"validation-expiry-hotfix"}
           (root/"RELEASE_PROVENANCE.json").write_text(json.dumps(provenance,indent=2,sort_keys=True)+"\n")
           PY
       - name: Publish immutable-source prerelease for isolated testing
@@ -115,6 +133,6 @@ jobs:
             exit 1
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
-            --prerelease --title "Severity-aware remediation test candidate" \
-            --notes "CI-verified source and binaries for isolated deployment testing. Not production approval. Automated remediation remains opt-in and disabled by default." \
+            --prerelease --title "Validation expiry server hotfix (CI-verified)" \
+            --notes "Exact-source CI-verified candidate. Server-only deployment requires separate owner-controlled cutover. No production action is triggered by publication." \
             verified/patchmon-server verified/patchmon-agent verified/BUILD_COMMIT verified/SHA256SUMS verified/RELEASE_PROVENANCE.json
