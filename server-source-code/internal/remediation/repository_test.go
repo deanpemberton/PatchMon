@@ -155,4 +155,51 @@ func TestMigrationAndRemediationRepository(t *testing.T) {
 	if id, e := ResolvePolicy(ctx, d, h.HostID); e != nil || id != "" {
 		t.Fatalf("exclusion ignored: %s %v", id, e)
 	}
+
+	// Each scenario uses the same synthetic host sequentially to preserve the
+	// production unique-active-run-per-host constraint.
+	t.Run("abandoned manual validation lifecycle", func(t *testing.T) {
+		cases := []struct {
+			name, status, snapshot string
+			dry                    bool
+			age                    time.Duration
+			completed              bool
+			expire                 bool
+		}{
+			{"old manual dry run", "validated", "{}", true, time.Hour, true, true},
+			{"fresh manual dry run", "validated", "{}", true, time.Minute, true, false},
+			{"managed priority validation", "validated", `{"severity_remediation":true,"priority_only":true}`, true, time.Hour, true, false},
+			{"unconfirmed completion", "validated", "{}", true, time.Hour, false, false},
+			{"running install", "running", "{}", false, time.Hour, false, false},
+			{"disconnected install", "agent_disconnected", "{}", false, time.Hour, false, false},
+			{"pending approval", "pending_approval", "{}", false, time.Hour, false, false},
+			{"approved validation", "approved", "{}", true, time.Hour, true, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var completed *time.Time
+				if tc.completed {
+					ts := now.Add(-tc.age)
+					completed = &ts
+				}
+				exec("INSERT INTO patch_runs(id,host_id,job_id,patch_type,status,dry_run,updated_at,completed_at,policy_snapshot) VALUES('fixture-validation','fixture-host','fixture-validation-job','patch_package',$1,$2,$3,$4,$5::jsonb)", tc.status, tc.dry, now.Add(-tc.age), completed, tc.snapshot)
+				defer exec("DELETE FROM patch_runs WHERE id='fixture-validation'")
+				n, e := ExpireAbandonedManualValidations(ctx, d, now)
+				want, count := tc.status, int64(0)
+				if tc.expire {
+					want, count = "cancelled", 1
+				}
+				var status string
+				if e != nil || n != count {
+					t.Fatalf("expiry count=%d want=%d err=%v", n, count, e)
+				}
+				if e = d.RawQueryRow(ctx, "SELECT status FROM patch_runs WHERE id='fixture-validation'").Scan(&status); e != nil || status != want {
+					t.Fatalf("status=%s want=%s err=%v", status, want, e)
+				}
+				if n, e = ExpireAbandonedManualValidations(ctx, d, now); e != nil || n != 0 {
+					t.Fatalf("non-idempotent expiry count=%d err=%v", n, e)
+				}
+			})
+		}
+	})
 }
