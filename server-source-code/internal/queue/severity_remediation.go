@@ -36,6 +36,16 @@ func (h *AutoPatchDispatchHandler) processRemediation(ctx context.Context) error
 	if err = lock.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(79301826)").Scan(&locked); err != nil || !locked {
 		return err
 	}
+	// The global limit includes manual dry runs, including those outside this
+	// policy. Expire only completed, unapproved validations before evaluating
+	// capacity; never release a disconnected or executing installation here.
+	expired, err := remediation.ExpireAbandonedManualValidations(ctx, h.db, now)
+	if err != nil {
+		return err
+	}
+	if expired > 0 {
+		h.log.Info("remediation: expired abandoned manual validations", "count", expired)
+	}
 	for _, c := range configs {
 		r := remediation.Report{EvaluatedAt: now, Mode: c.Policy.Mode, EvidenceAvailable: evidenceErr == nil, ExecutionEnabled: remediation.ExecutionEnabled(), Hosts: []remediation.HostReport{}}
 		if evidenceErr != nil {
