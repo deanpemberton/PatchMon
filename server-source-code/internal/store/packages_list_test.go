@@ -23,8 +23,15 @@ func TestListPackagesSQLHostScopedSource(t *testing.T) {
 	}
 
 	fleet, _ := listPackagesSQL(packagesListFilters{}, "status", "asc", 50, 0)
-	if !strings.Contains(fleet, "LEFT JOIN mv_package_stats") || strings.Contains(fleet, "host_packages") {
-		t.Fatal("unfiltered list must stay on mv_package_stats with no host_packages scan")
+	// Exact-candidate advisory matching necessarily reads host_packages in
+	// bounded CTEs; the main fleet SELECT must still use cached fleet stats
+	// and must not join per-host rows (which would duplicate packages).
+	main := fleet[strings.LastIndex(fleet, "FROM packages p\n"):]
+	if !strings.Contains(main, "LEFT JOIN mv_package_stats") || strings.Contains(main, "JOIN host_packages") {
+		t.Fatal("unfiltered list must use materialized fleet statistics without per-host row fanout")
+	}
+	if !strings.Contains(fleet, "hp.needs_update AND hp.available_version IS DISTINCT FROM hp.current_version") {
+		t.Fatal("pending evidence must be restricted to exact available candidates")
 	}
 
 	sec := "false"

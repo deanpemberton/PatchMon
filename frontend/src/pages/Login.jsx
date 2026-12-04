@@ -14,6 +14,12 @@ import { LoginCommunityLinks } from "../components/CommunityLinks";
 import DiscordIcon from "../components/DiscordIcon";
 import { useAuth } from "../contexts/AuthContext";
 import { authAPI, getGlobalTimezone, isCorsError } from "../utils/api";
+import {
+	AUTO_OIDC_ATTEMPT,
+	FLATNET_PATCHMON_ORIGIN,
+	OIDC_LOGIN_PATH,
+	shouldStartFlatnetOidc,
+} from "../utils/flatnetOidcRecovery";
 import { resolveLogoPath } from "../utils/logoPaths";
 import { compareVersions, isUpdateAvailable } from "../utils/version";
 
@@ -58,6 +64,12 @@ const Login = () => {
 		passwordFallback: false,
 	});
 	const [oidcConfigLoaded, setOidcConfigLoaded] = useState(false);
+	const [oidcConfigFailed, setOidcConfigFailed] = useState(false);
+	// Capture the initial callback query before the error handler clears it.
+	const [initialLoginSearch] = useState(() => window.location.search);
+	const flatnetConfigFallback =
+		window.location.origin === FLATNET_PATCHMON_ORIGIN && oidcConfigFailed;
+	const hideLocalAuth = oidcConfig.disableLocalAuth || flatnetConfigFallback;
 	const [discordConfig, setDiscordConfig] = useState({
 		enabled: false,
 		buttonText: "Login with Discord",
@@ -131,7 +143,11 @@ const Login = () => {
 	useEffect(() => {
 		const fetchOidcConfig = async () => {
 			try {
-				const response = await fetch("/api/v1/auth/oidc/config");
+				const response = await fetch("/api/v1/auth/oidc/config", {
+					cache: "no-store",
+					redirect: "error",
+					signal: AbortSignal.timeout(8000),
+				});
 				if (!response.ok) {
 					throw new Error(`Failed to fetch OIDC config: ${response.status}`);
 				}
@@ -139,6 +155,7 @@ const Login = () => {
 				const config = await response.json();
 				setOidcConfig(config);
 			} catch (error) {
+				setOidcConfigFailed(true);
 				console.error("Failed to fetch OIDC config:", error);
 			} finally {
 				// Fail open: the server still refuses password login when local auth is disabled.
@@ -148,13 +165,28 @@ const Login = () => {
 		fetchOidcConfig();
 	}, []);
 
-	// NOTE: We intentionally do NOT auto-redirect to the IdP when disableLocalAuth
-	// is true. Auto-bouncing the user off the login page the moment it mounts is
-	// surprising UX: they can't see where they're about to be redirected, error
-	// states flash and disappear, and there is no way to cancel. Instead, the
-	// password form is hidden (see `!oidcConfig.disableLocalAuth` guards further
-	// down the JSX) and the SSO button is the single clear call-to-action. One
-	// explicit click → IdP. Same end result, predictable UX.
+	// Flatnet deliberately opts into a single automatic top-level sign-in.
+	// A failed callback or explicit logout remains on the login screen.
+	useEffect(() => {
+		if (!oidcConfigLoaded) return;
+		try {
+			if (
+				!shouldStartFlatnetOidc({
+					origin: window.location.origin,
+					search: initialLoginSearch,
+					explicitLogout: sessionStorage.getItem("explicit_logout"),
+					attempted: sessionStorage.getItem(AUTO_OIDC_ATTEMPT),
+					config: oidcConfig,
+					configFailed: oidcConfigFailed,
+				})
+			)
+				return;
+			sessionStorage.setItem(AUTO_OIDC_ATTEMPT, "true");
+			window.location.replace(OIDC_LOGIN_PATH);
+		} catch {
+			// If browser storage is unavailable, keep the manual sign-in link.
+		}
+	}, [oidcConfigLoaded, oidcConfig, oidcConfigFailed, initialLoginSearch]);
 
 	// Handle OIDC/Discord callback fallback.
 	// The primary success path is now: backend redirects to /?oidc=success, AuthContext
@@ -685,7 +717,7 @@ const Login = () => {
 								</div>
 							)}
 							{/* Only show form fields if local auth is not disabled */}
-							{oidcConfigLoaded && !oidcConfig.disableLocalAuth && (
+							{oidcConfigLoaded && !hideLocalAuth && (
 								<div className="space-y-4">
 									<div>
 										<label
@@ -844,7 +876,7 @@ const Login = () => {
 							)}
 
 							{/* Only show local auth form if not disabled by OIDC config */}
-							{oidcConfigLoaded && !oidcConfig.disableLocalAuth && (
+							{oidcConfigLoaded && !hideLocalAuth && (
 								<div>
 									<button
 										type="submit"
@@ -866,9 +898,9 @@ const Login = () => {
 							)}
 
 							{/* SSO Login Button */}
-							{oidcConfig.enabled && (
-								<div className={oidcConfig.disableLocalAuth ? "" : "mt-4"}>
-									{!oidcConfig.disableLocalAuth && (
+							{(oidcConfig.enabled || flatnetConfigFallback) && (
+								<div className={hideLocalAuth ? "" : "mt-4"}>
+									{!hideLocalAuth && (
 										<div className="relative">
 											<div className="absolute inset-0 flex items-center">
 												<div className="w-full border-t border-secondary-300 dark:border-secondary-600"></div>
@@ -883,13 +915,20 @@ const Login = () => {
 
 									<button
 										onClick={() => {
-											sessionStorage.removeItem("explicit_logout");
-											window.location.href = "/api/v1/auth/oidc/login";
+											try {
+												sessionStorage.removeItem("explicit_logout");
+												sessionStorage.setItem(AUTO_OIDC_ATTEMPT, "true");
+											} catch {
+												// Manual navigation works without browser storage.
+											}
+											window.location.href = OIDC_LOGIN_PATH;
 										}}
-										className={`${oidcConfig.disableLocalAuth ? "" : "mt-4"} w-full flex justify-center py-2 px-4 border border-secondary-300 dark:border-secondary-600 rounded-md shadow-sm text-sm font-medium text-secondary-700 dark:text-secondary-200 bg-white dark:bg-secondary-800 hover:bg-secondary-50 dark:hover:bg-secondary-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary-500`}
+										className={`${hideLocalAuth ? "" : "mt-4"} w-full flex justify-center py-2 px-4 border border-secondary-300 dark:border-secondary-600 rounded-md shadow-sm text-sm font-medium text-secondary-700 dark:text-secondary-200 bg-white dark:bg-secondary-800 hover:bg-secondary-50 dark:hover:bg-secondary-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary-500`}
 										type="button"
 									>
-										{oidcConfig.buttonText || "Login with SSO"}
+										{flatnetConfigFallback
+											? "Login with Authelia"
+											: oidcConfig.buttonText || "Login with SSO"}
 									</button>
 								</div>
 							)}
@@ -913,7 +952,7 @@ const Login = () => {
 
 							{oidcConfigLoaded &&
 								signupEnabled &&
-								!oidcConfig.disableLocalAuth &&
+								!hideLocalAuth &&
 								!oidcConfig.passwordFallback && (
 									<div className="text-center">
 										<p className="text-sm text-secondary-700 dark:text-white">

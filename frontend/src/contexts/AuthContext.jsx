@@ -8,6 +8,7 @@ import {
 import { flushSync } from "react-dom";
 import { AUTH_PHASES, isAuthPhase } from "../constants/authPhases";
 import { isCorsError } from "../utils/api";
+import { AUTO_OIDC_ATTEMPT } from "../utils/flatnetOidcRecovery";
 import { fetchWithSessionRefresh } from "../utils/sessionRefresh";
 
 // Development-only logging to prevent error details exposure in production
@@ -208,6 +209,15 @@ export const AuthProvider = ({ children }) => {
 
 				if (response.ok) {
 					const data = await response.json();
+					// A server-validated profile, not a URL flag, ends the
+					// one-attempt automatic OIDC recovery window.
+					if (data.user && !abortController.signal.aborted) {
+						try {
+							sessionStorage.removeItem(AUTO_OIDC_ATTEMPT);
+						} catch {
+							// Storage may be unavailable.
+						}
+					}
 					if (!abortController.signal.aborted && needsAccountSetup(data.user)) {
 						setUser(data.user);
 						setAuthPhase(AUTH_PHASES.ACCOUNT_SETUP_REQUIRED);
