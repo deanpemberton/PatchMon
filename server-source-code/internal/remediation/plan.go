@@ -286,6 +286,34 @@ func LatestAttempt(ctx context.Context, d *database.DB, s Snapshot) (string, err
 	return id, err
 }
 
+// ExpireAbandonedManualValidations releases global concurrency capacity held by
+// completed, unapproved dry runs outside severity remediation. Managed receipts
+// retain the evidence/revision-specific expiration and retry path below.
+// ApproveAndCreateRun uses a conditional status transition in the same database;
+// an approval racing this update either wins or must request a fresh validation.
+func ExpireAbandonedManualValidations(ctx context.Context, d *database.DB, now time.Time) (int64, error) {
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	tag, err := tx.Exec(ctx, `UPDATE patch_runs r
+		SET status='cancelled',error_message='Unapproved manual validation expired',updated_at=NOW()
+		WHERE r.status='validated' AND r.dry_run
+		AND r.completed_at IS NOT NULL AND r.completed_at <= $1
+		AND COALESCE(r.policy_snapshot->>'severity_remediation','false') <> 'true'
+		AND r.approved_by_user_id IS NULL
+		AND NOT EXISTS (SELECT 1 FROM patch_runs child WHERE child.validation_run_id=r.id)`,
+		now.UTC().Add(-validationMaxAge))
+	if err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 // Expire unused native validation receipts. Never change executing or approved
 // runs. This prevents a changed candidate or expired dry run blocking all slots.
 func ExpirePriorityValidations(ctx context.Context, d *database.DB, c Configuration, e Evidence, now time.Time) error {
